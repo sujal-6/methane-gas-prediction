@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Generated at runtime (the directories stay in Git through their .gitkeep files)
+artifacts/*
+logs/*
+reports/*
+data/processed/*
+!**/.gitkeep
+
+# Local / secrets
+.env
+.env.*
+.DS_Store
+.ipynb_checkpoints/
+.vscode/
+.idea/
