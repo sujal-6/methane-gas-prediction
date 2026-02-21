@@ -3,25 +3,29 @@ project:
   version: 1.0.0
 
 data:
-  raw_path: data/raw/Methane Gas From Different Crops.csv
+  raw_path: data/raw/methane_gas_from_different_crops.csv
   window_size: 14
   test_split: 0.2
+  val_split: 0.1
+  split_by: series        # "series" = unseen experiments, "crop" = unseen crops
 
 training:
-  batch_size: 32
-  epochs: 10
+  batch_size: 128
+  epochs: 30
   learning_rate: 0.001
+  patience: 5             # early stopping on validation loss
   seed: 42
 
 models:
   tcn:
-    channels: 64
+    channels: [64, 128, 256]
     kernel_size: 3
+    dropout: 0.0
   lstm:
     hidden_size: 64
   rnn:
     hidden_size: 64
 
 output:
-  model_dir: models/
-  report_dir: reports/
+  artifact_dir: artifacts
+  report_dir: reports
