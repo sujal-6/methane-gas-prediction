@@ -1,10 +1,8 @@
-from typing import List
-
 import torch
 import torch.nn as nn
 
-class TemporalBlock(nn.Module):
 
+class TemporalBlock(nn.Module):
     def __init__(
         self,
         in_channels: int,
@@ -37,9 +35,7 @@ class TemporalBlock(nn.Module):
         self.dropout2 = nn.Dropout(dropout)
 
         self.downsample = (
-            nn.Conv1d(in_channels, out_channels, 1)
-            if in_channels != out_channels
-            else None
+            nn.Conv1d(in_channels, out_channels, 1) if in_channels != out_channels else None
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -59,11 +55,10 @@ class TemporalBlock(nn.Module):
 
 
 class TCN(nn.Module):
-
     def __init__(
         self,
         num_features: int,
-        channels: List[int] | None = None,
+        channels: list[int] | None = None,
         kernel_size: int = 3,
         dropout: float = 0.0,
     ) -> None:
@@ -71,7 +66,7 @@ class TCN(nn.Module):
         if channels is None:
             channels = [64, 128, 256]
 
-        layers: List[nn.Module] = []
+        layers: list[nn.Module] = []
         in_ch = num_features
         for i, out_ch in enumerate(channels):
             dilation = 2**i
@@ -97,32 +92,5 @@ class TCN(nn.Module):
         # x: (batch, time, features)
         x = x.permute(0, 2, 1)  # (B, F, T)
         x = self.network(x)
-        return self.head(x)
-
-
-class TCNWithCropEmbedding(nn.Module):
-
-    def __init__(
-        self,
-        num_crops: int,
-        num_features: int,
-        channels: List[int] | None = None,
-        kernel_size: int = 3,
-        dropout: float = 0.0,
-    ) -> None:
-        super().__init__()
-
-        self.crop_emb = nn.Embedding(num_crops, 8)
-        self.tcn = TCN(
-            num_features=num_features + 8,
-            channels=channels,
-            kernel_size=kernel_size,
-            dropout=dropout,
-        )
-
-    def forward(self, x_num: torch.Tensor, crop_idx: torch.Tensor) -> torch.Tensor:
-        # x_num: (B, T, F)
-        crop_emb = self.crop_emb(crop_idx)  # (B, 8)
-        crop_emb = crop_emb.unsqueeze(1).repeat(1, x_num.size(1), 1)
-        x = torch.cat([x_num, crop_emb], dim=2)
-        return self.tcn(x)
+        out: torch.Tensor = self.head(x)
+        return out
