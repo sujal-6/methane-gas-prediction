@@ -1,98 +1,28 @@
-import os
-import json
-from typing import Dict
+"""`methane train`: train models on the configured dataset and write bundles + reports."""
 
-import joblib
-import numpy as np
-import pandas as pd
-import torch
-from sklearn.model_selection import train_test_split
+from __future__ import annotations
 
-from src.data.preprocessing import DataPreprocessor
-from src.data.sequence_builder import build_sequences
-from src.evaluation.metrics import evaluate
-from src.models.tcn import TCN
-from src.models.lstm import LSTMModel
-from src.models.rnn import RNNModel
-from src.models.trainer import train_model
-from src.utils.io import save_model
-from src.utils.seed import set_seed
+from pathlib import Path
 
-CONFIG_PATH = "config/config.yaml"
+import typer
 
-def load_config(path: str) -> Dict:
-    import yaml
+from methane_prediction.config import load_settings
+from methane_prediction.training.pipeline import run_training
 
-    with open(path, "r") as f:
-        return yaml.safe_load(f)
 
-def main() -> None:
-    cfg = load_config(CONFIG_PATH)
-    set_seed(cfg["training"]["seed"])
+def run_train(
+    config: Path,
+    models: list[str] | None = None,
+    max_series: int | None = None,
+) -> dict[str, dict[str, float]]:
+    settings = load_settings(config)
+    results = run_training(settings, model_names=models, max_series=max_series)
 
-    os.makedirs(cfg["output"]["model_dir"], exist_ok=True)
-    os.makedirs(cfg["output"]["report_dir"], exist_ok=True)
-
-    df = pd.read_csv(cfg["data"]["raw_path"])
-
-    preprocessor = DataPreprocessor()
-    df_proc = preprocessor.fit_transform(df)
-
-    joblib.dump(preprocessor, os.path.join(cfg["output"]["model_dir"], "preprocessor.joblib"))
-
-    X, y = build_sequences(df_proc, window=cfg["data"]["window_size"])
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=cfg["data"]["test_split"], random_state=cfg["training"]["seed"]
+    typer.echo(f"\nHeld-out test results (split_by={settings.data.split_by}):")
+    typer.echo(f"{'model':<12}{'RMSE':>12}{'MAE':>12}{'R2':>9}{'WAPE':>9}")
+    for name, m in results.items():
+        typer.echo(f"{name:<12}{m['RMSE']:>12.6f}{m['MAE']:>12.6f}{m['R2']:>9.4f}{m['WAPE']:>9.3f}")
+    typer.echo(
+        f"\nBundles: {settings.output.artifact_dir}/<model>   Reports: {settings.output.report_dir}"
     )
-
-    num_features = X.shape[2]
-
-    models = {
-        "tcn": TCN(
-            num_features=num_features,
-            channels=[64, 128, 256],
-            kernel_size=cfg["models"]["tcn"]["kernel_size"],
-        ),
-        "lstm": LSTMModel(input_dim=num_features, hidden=cfg["models"]["lstm"]["hidden_size"]),
-        "rnn": RNNModel(input_dim=num_features, hidden=cfg["models"]["rnn"]["hidden_size"]),
-    }
-
-    comparison: Dict[str, Dict] = {}
-
-    for name, model in models.items():
-        print(f"\nTraining {name.upper()}")
-        trained_model, last_loss = train_model(
-            model,
-            X_train,
-            y_train,
-            epochs=cfg["training"]["epochs"],
-            lr=cfg["training"]["learning_rate"],
-            batch_size=cfg["training"]["batch_size"],
-        )
-
-        with torch.no_grad():
-            preds = trained_model(torch.tensor(X_test, dtype=torch.float32)).squeeze().numpy()
-
-        metrics = evaluate(y_test, preds)
-        metrics["train_final_mse"] = last_loss
-        comparison[name.upper()] = metrics
-
-        model_path = os.path.join(cfg["output"]["model_dir"], f"{name}.pt")
-        meta = {
-            "model_name": name,
-            "metrics": metrics,
-        }
-        save_model(trained_model, model_path, metadata=meta)
-
-        print(f"Saved {name.upper()} model to {model_path}")
-
-    comparison_path = os.path.join(cfg["output"]["report_dir"], "model_comparison.json")
-    with open(comparison_path, "w") as f:
-        json.dump(comparison, f, indent=4)
-
-    print(f"\n Model comparison report saved to {comparison_path}")
-
-
-if __name__ == "__main__":
-    main()
+    return results
