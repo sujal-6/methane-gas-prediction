@@ -1,41 +1,55 @@
-import os
-import torch
-import pandas as pd
-import numpy as np
+"""`methane evaluate`: score one saved bundle on the held-out series recorded at training time."""
 
-from src.data.preprocessing import DataPreprocessor
-from src.data.sequence_builder import build_sequences
-from src.evaluation.metrics import evaluate
-from src.evaluation.plots import plot_predictions
-from src.evaluation.report import generate_report
-from src.models.tcn import TCN
+from __future__ import annotations
 
-MODEL_PATH = "models/tcn.pt"
+from pathlib import Path
 
-if not os.path.exists(MODEL_PATH):
-    raise FileNotFoundError(
-        "Model not found. Please run `python train.py` first."
+import typer
+
+from methane_prediction.config import load_settings
+from methane_prediction.constants import METHANE_SCALED
+from methane_prediction.data.windowing import make_windows
+from methane_prediction.evaluation.metrics import evaluate
+from methane_prediction.evaluation.plots import plot_predictions
+from methane_prediction.evaluation.report import generate_report
+from methane_prediction.exceptions import DataValidationError
+from methane_prediction.inference.bundle import load_bundle
+from methane_prediction.training.pipeline import load_dataset, persistence_report, test_frame
+
+
+def run_evaluate(config: Path, model_name: str = "tcn", plot: bool = True) -> dict[str, float]:
+    settings = load_settings(config)
+    bundle = load_bundle(settings.output.artifact_dir / model_name)
+
+    dataset = load_dataset(settings.data.raw_path)
+    held_out = test_frame(settings, dataset)
+    if held_out.empty:
+        raise DataValidationError("No held-out series found; run `methane train` first")
+
+    windows = make_windows(
+        bundle.preprocessor.transform(held_out),
+        window=bundle.window,
+        features=bundle.manifest.features,
+        target=METHANE_SCALED,
     )
+    y_true = bundle.preprocessor.inverse_target(windows.y)
+    y_pred = bundle.predict_windows(windows.X)
+    metrics = evaluate(y_true, y_pred)
+    baseline = persistence_report(bundle.preprocessor, windows)
 
-df = pd.read_csv("data/raw/Methane Gas From Different Crops.csv")
+    typer.echo(f"\n{model_name.upper()} on {len(y_true)} held-out windows:")
+    for key, value in metrics.items():
+        typer.echo(f"  {key}: {value:.6f}")
+    typer.echo(f"  (persistence baseline R2: {baseline['R2']:.4f})")
 
-prep = DataPreprocessor()
-df = prep.fit_transform(df)
-
-X, y = build_sequences(df)
-
-model = TCN(num_features=X.shape[2])
-model.load_state_dict(torch.load(MODEL_PATH, map_location="cpu"))
-model.eval()
-
-with torch.no_grad():
-    preds = model(torch.tensor(X, dtype=torch.float32)).squeeze().numpy()
-
-metrics = evaluate(y, preds)
-
-print("\nEvaluation Metrics:")
-for k, v in metrics.items():
-    print(f"{k}: {v:.4f}")
-
-plot_predictions(y[:200], preds[:200])
-generate_report(metrics, model_name="TCN")
+    report = generate_report(
+        metrics, model_name=model_name.upper(), output_dir=settings.output.report_dir
+    )
+    typer.echo(f"Report: {report}")
+    if plot:
+        image = settings.output.report_dir / f"{model_name}_predictions.png"
+        plot_predictions(
+            y_true[:200], y_pred[:200], title=f"{model_name.upper()} (held-out)", save_path=image
+        )
+        typer.echo(f"Plot:   {image}")
+    return metrics
