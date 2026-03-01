@@ -1,110 +1,105 @@
-from enum import Enum
-from typing import List, Literal
+"""FastAPI service. Bundles are loaded once at start-up; requests only run inference."""
 
-import joblib
-import numpy as np
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+
 import pandas as pd
-import torch
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
-from src.data.preprocessing import DataPreprocessor
-from src.inference.predictor import MethanePredictor
-from src.models.lstm import LSTMModel
-from src.models.rnn import RNNModel
-from src.models.tcn import TCN
+from methane_prediction.exceptions import (
+    ArtifactNotFoundError,
+    DataValidationError,
+    InvalidArtifactError,
+)
+from methane_prediction.inference.bundle import ModelBundle, load_all_bundles
+from methane_prediction.serving.schemas import (
+    ModelInfo,
+    PredictRequest,
+    PredictResponse,
+)
 
-
-class ModelName(str, Enum):
-    tcn = "tcn"
-    lstm = "lstm"
-    rnn = "rnn"
-
-
-class Timestep(BaseModel):
-    Crop: str
-    Run_ID: int
-    Day: int
-    Temperature_C: float
-    pH: float
-    VFA_mgL: float
-    VS_percent: float
-    CN_Ratio: float
-    Lignin_percent: float
+ARTIFACT_DIR_ENV = "METHANE_ARTIFACT_DIR"
 
 
-class PredictRequest(BaseModel):
-    model: ModelName = Field(default=ModelName.tcn, description="Model to use for prediction")
-    window_size: int = Field(default=14, description="Sequence length used during training")
-    sequence: List[Timestep]
-
-
-class PredictResponse(BaseModel):
-    model: ModelName
-    predicted_methane_m3: float
-
-
-app = FastAPI(title="Methane Prediction API", version="1.0.0")
-
-
-def _load_preprocessor(model_dir: str = "models") -> DataPreprocessor:
+def _version() -> str:
     try:
-        return joblib.load(f"{model_dir}/preprocessor.joblib")
-    except Exception as exc:
-        raise RuntimeError("Preprocessor not found. Please run training first.") from exc
+        return version("methane-prediction")
+    except PackageNotFoundError:
+        return "0+unknown"
 
 
-def _load_model(model_name: ModelName, num_features: int, model_dir: str = "models") -> MethanePredictor:
-    path = f"{model_dir}/{model_name.value}.pt"
-    if not torch.cuda.is_available():
-        map_location = "cpu"
-    else:
-        map_location = None
-
-    if model_name == ModelName.tcn:
-        base = TCN(num_features=num_features)
-    elif model_name == ModelName.lstm:
-        base = LSTMModel(input_dim=num_features)
-    else:
-        base = RNNModel(input_dim=num_features)
-
-    state = torch.load(path, map_location=map_location)
-    base.load_state_dict(state)
-    return MethanePredictor(base)
+def _error(status: int, code: str, detail: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"error": code, "detail": detail})
 
 
-@app.get("/health")
-def health() -> dict:
-    return {"status": "ok"}
+def create_app(artifact_dir: str | Path | None = None) -> FastAPI:
+    directory = Path(artifact_dir or os.environ.get(ARTIFACT_DIR_ENV, "artifacts"))
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.bundles = load_all_bundles(directory)  # fail fast if nothing is trained
+        yield
 
-@app.post("/predict", response_model=PredictResponse)
-def predict(payload: PredictRequest) -> PredictResponse:
-    if len(payload.sequence) < payload.window_size:
-        raise HTTPException(
-            status_code=422,
-            detail=f"At least window_size={payload.window_size} timesteps are required",
+    app = FastAPI(title="Methane Prediction API", version=_version(), lifespan=lifespan)
+
+    @app.exception_handler(DataValidationError)
+    async def _bad_input(_: Request, exc: DataValidationError) -> JSONResponse:
+        return _error(422, "invalid_input", str(exc))
+
+    @app.exception_handler(ArtifactNotFoundError)
+    @app.exception_handler(InvalidArtifactError)
+    async def _not_ready(_: Request, exc: Exception) -> JSONResponse:
+        return _error(503, "model_unavailable", str(exc))
+
+    def bundles_of(request: Request) -> dict[str, ModelBundle]:
+        bundles: dict[str, ModelBundle] = request.app.state.bundles
+        return bundles
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        """Liveness: the process is up."""
+        return {"status": "ok"}
+
+    @app.get("/ready")
+    def ready(request: Request) -> dict[str, object]:
+        """Readiness: models are loaded."""
+        return {"status": "ready", "models": sorted(bundles_of(request))}
+
+    @app.get("/v1/models", response_model=list[ModelInfo])
+    def list_models(request: Request) -> list[ModelInfo]:
+        return [
+            ModelInfo(name=name, window_size=b.window, metrics=b.manifest.metrics)
+            for name, b in sorted(bundles_of(request).items())
+        ]
+
+    @app.post("/v1/predict", response_model=PredictResponse)
+    @app.post("/predict", response_model=PredictResponse, include_in_schema=False)
+    def predict(payload: PredictRequest, request: Request) -> PredictResponse:
+        """Forecast methane (m³) for the day after the last supplied observation."""
+        bundles = bundles_of(request)
+        bundle = bundles.get(payload.model)
+        if bundle is None:
+            raise DataValidationError(
+                f"Model {payload.model!r} is not loaded. Available: {sorted(bundles)}"
+            )
+        history = pd.DataFrame(
+            [step.model_dump(exclude={"Crop", "Run_ID"}) for step in payload.sequence]
+        )
+        value = bundle.forecast_next_day(history)
+        return PredictResponse(
+            model=payload.model,
+            predicted_methane_m3=value,
+            forecast_day=int(history["Day"].max()) + 1,
+            window_size=bundle.window,
         )
 
-    df = pd.DataFrame([s.dict() for s in payload.sequence])
+    return app
 
-    preprocessor = _load_preprocessor()
-    df_proc = preprocessor.transform(df)
 
-    feature_cols = [
-        "Crop",
-        "Temperature_C",
-        "pH",
-        "VFA_mgL",
-        "VS_percent",
-        "CN_Ratio",
-        "Lignin_percent",
-    ]
-
-    seq = df_proc.sort_values("Day").iloc[-payload.window_size :][feature_cols].values
-    num_features = seq.shape[1]
-
-    predictor = _load_model(payload.model, num_features=num_features)
-    pred = predictor.predict(seq)
-
-    return PredictResponse(model=payload.model, predicted_methane_m3=float(pred))
+app = create_app()
