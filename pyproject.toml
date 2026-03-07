@@ -51,7 +51,6 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "N", "C4", "SIM", "PTH", "RUF", "S", "NPY", "PD", "T20"]
 ignore = [
-  "PD901",   # `df` is the conventional name in a data project
   "N803",    # capital X is the ML convention for feature matrices
   "N806",
   "RUF012",
