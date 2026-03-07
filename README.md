@@ -1,59 +1,65 @@
 # Methane Gas Prediction From Crops
 
-End-to-end machine learning system to predict **daily methane production (m³)** from crop-based anaerobic digestion using time-series deep learning. The pipeline uses **Temporal Convolutional Networks (TCN)** as the primary model and benchmarks performance against **LSTM** and **vanilla RNN**.
+End-to-end machine learning system to predict **daily methane production (m³)** from crop-based anaerobic digestion using time-series deep learning. The pipeline uses a **Temporal Convolutional Network (TCN)** as the primary model and benchmarks it against **LSTM** and a vanilla **RNN**.
 
 ---
 
 ## Project Overview
 
-- **Goal:** Accurately predict daily methane output from crop digestion using multivariate time-series data.
-- **Models:** TCN (primary), LSTM, RNN — trained and compared with a unified framework.
-- **Outputs:** Trained models, evaluation metrics (RMSE, MAE, MAPE, R²), comparison reports, REST API, and Streamlit dashboard.
+- **Goal:** Forecast the next day's methane output from the previous days of a digestion run.
+- **Models:** TCN (primary), LSTM, RNN, trained and compared through one shared pipeline.
+- **Outputs:** Self-describing model bundles, held-out evaluation metrics, a comparison report, a REST API and a Streamlit dashboard.
 
 ---
 
 ## Dataset
 
-| Type | Description |
+| Item | Description |
 |------|-------------|
-| **Location** | `data/raw/Methane Gas From Different Crops.csv` |
-| **Type** | Multivariate time-series, multiple runs/batches |
+| **Location** | `data/raw/methane_gas_from_different_crops.csv` |
+| **Shape** | 120,000 rows: 100 crops × 30 runs × 40 days |
+| **Type** | Multivariate daily time series |
 
-**Input features**
+**Columns**
 
-- `Crop` (categorical)
-- `Run_ID` (batch/experiment identifier)
-- `Day` (time index)
-- `Temperature_C`, `pH`, `VFA_mgL`, `VS_percent`, `CN_Ratio`, `Lignin_percent`
+- `Crop`, `Run_ID`, `Day`
+- `Temperature_C`, `pH`, `VFA_mgL` (change from day to day)
+- `VS_percent`, `CN_Ratio`, `Lignin_percent` (constant for a given crop)
+- `Daily_Methane_m3` (target)
 
-**Target**
-
-- `Daily_Methane_m3`
+**One experiment is identified by `Crop` and `Run_ID` together.** `Run_ID` runs from 0 to 29 and is reused by every crop, so it cannot identify a series on its own.
 
 ---
 
 ## Project Structure
 
 ```
-methane_prediction/
-├── api/
-│   └── app.py              # FastAPI: /health, /predict
-├── config/
-│   └── config.yaml         # Data, training, model config
+methane-gas-prediction/
+├── configs/
+│   └── default.yaml            # data, training and model settings
 ├── data/
-│   └── raw/                # Raw CSV dataset
-├── models/                 # Saved .pt models + preprocessor.joblib
-├── reports/                # model_comparison.json, per-model reports
-├── src/
-│   ├── data/               # preprocessing, sequence_builder, schema, drift
-│   ├── evaluation/         # metrics, plots, report
-│   ├── inference/          # predictor
-│   ├── models/             # tcn, lstm, rnn, trainer
-│   └── utils/              # io, logger, seed
-├── dashboard.py            # Streamlit dashboard
-├── train.py                # Train TCN, LSTM, RNN; save models & comparison
-├── evaluate.py             # Evaluate a single model (e.g. TCN)
-├── requirements.txt
+│   ├── raw/                    # source CSV
+│   └── processed/              # generated, not tracked
+├── artifacts/                  # trained model bundles (generated, not tracked)
+├── reports/                    # comparison + per-model reports (generated, not tracked)
+├── logs/                       # log files (generated, not tracked)
+├── src/methane_prediction/
+│   ├── config.py               # typed, validated configuration
+│   ├── constants.py            # column names and feature layout
+│   ├── exceptions.py           # domain errors
+│   ├── logging_config.py
+│   ├── reproducibility.py      # seeding
+│   ├── data/                   # preprocessing, windowing, splits
+│   ├── models/                 # tcn, lstm, rnn, registry
+│   ├── training/               # trainer, pipeline
+│   ├── evaluation/             # metrics, plots, report
+│   ├── inference/              # predictor, bundle (save / load)
+│   ├── monitoring/             # drift checks
+│   ├── serving/                # FastAPI app and schemas
+│   ├── dashboard/              # Streamlit app
+│   └── cli/                    # `methane` command
+├── tests/
+├── pyproject.toml
 └── README.md
 ```
 
@@ -61,138 +67,203 @@ methane_prediction/
 
 ## Installation
 
+Python 3.10 or newer.
+
 ```bash
-# Clone or navigate to project
-cd methane_prediction
-
-# Create virtual environment (optional)
 python -m venv venv
-venv\Scripts\activate   # Windows
-# source venv/bin/activate  # Linux/macOS
+venv\Scripts\activate        # Windows
+# source venv/bin/activate   # Linux / macOS
 
-# Install dependencies
-pip install -r requirements.txt
-
-# Optional: PyYAML, joblib, streamlit if not already installed
-pip install pyyaml joblib streamlit
+pip install -e ".[serve,dashboard,dev]"
+pre-commit install
 ```
+
+Extras: `serve` (REST API), `dashboard` (Streamlit), `dev` (tests, linting, type checking).
 
 ---
 
 ## Usage
 
-### 1. Train models and generate reports
+All commands run from the repository root and read `configs/default.yaml` unless `--config` is given.
 
-Uses `config/config.yaml` for paths, window size, train/test split, and hyperparameters.
-
-```bash
-python train.py
-```
-
-- Fits `DataPreprocessor`, saves to `models/preprocessor.joblib`
-- Builds sequences (default window = 14), splits train/test
-- Trains TCN, LSTM, RNN; evaluates each (RMSE, MAE, MAPE, R²)
-- Saves models to `models/*.pt` and metadata to `models/*_meta.json`
-- Writes `reports/model_comparison.json`
-
-### 2. Run the REST API
+### 1. Train and compare models
 
 ```bash
-uvicorn api.app:app --reload --host 0.0.0.0 --port 8000
+methane train
+methane train --model tcn --model lstm     # a subset
+methane train --max-series 600             # quick smoke run on 600 random series
 ```
 
-- **GET /health** — Health check (`{"status": "ok"}`)
-- **POST /predict** — Prediction with model selection and sequence input (see API section below)
+- Splits **whole experiments** into train / validation / test before any windowing
+- Fits the preprocessor on the training experiments only
+- Trains with validation loss, early stopping and best-epoch restore
+- Scores each model on the held-out experiments, next to a **persistence baseline** (tomorrow = today)
+- Writes one bundle per model to `artifacts/<model>/` and `reports/model_comparison.json`, `reports/split.json`
 
-### 3. Run the Streamlit dashboard
+### 2. Evaluate a saved model
 
 ```bash
-streamlit run dashboard.py
+methane evaluate --model tcn
 ```
 
-- **Overview:** Global model comparison table, predicted vs actual curves
-- **Per-run Analysis:** Select `Run_ID`, view per-model metrics and curves
-- **Interactive Prediction:** Upload a CSV (same schema as training) and get methane prediction for chosen model
+Scores the model on the exact held-out experiments recorded at training time and writes `reports/<MODEL>_report.json` and `reports/<model>_predictions.png`.
 
-### 4. Evaluate a single model (e.g. TCN)
+### 3. Run the REST API
 
 ```bash
-python evaluate.py
+methane serve --host 0.0.0.0 --port 8000
 ```
 
-Uses `models/tcn.pt` by default; prints metrics and generates report/plots.
+The service loads every bundle in `artifacts/` once at start-up and refuses to start if there is none. Set `METHANE_ARTIFACT_DIR` to use another folder.
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/health` | Liveness |
+| GET | `/ready` | Readiness and loaded models |
+| GET | `/v1/models` | Window size and test metrics per model |
+| POST | `/v1/predict` | Next-day forecast (`/predict` still works) |
+
+### 4. Run the Streamlit dashboard
+
+```bash
+streamlit run src/methane_prediction/dashboard/app.py
+```
+
+- **Overview:** held-out comparison table including the persistence baseline
+- **Series analysis:** choose a crop and run; actual vs predicted curves, with a notice when the series was part of training data
+- **Interactive:** upload a CSV history and get a next-day forecast
+
+Set `METHANE_CONFIG` to use a config other than `configs/default.yaml`.
 
 ---
 
 ## Configuration
 
-Edit `config/config.yaml`:
+Edit `configs/default.yaml`. Unknown keys and wrong types are rejected at start-up.
 
 | Section | Key | Description |
 |---------|-----|-------------|
-| `data` | `raw_path` | Path to raw CSV |
-| `data` | `window_size` | Sequence length (default 14) |
-| `data` | `test_split` | Test fraction (default 0.2) |
-| `training` | `batch_size`, `epochs`, `learning_rate`, `seed` | Training settings |
-| `models` | `tcn` / `lstm` / `rnn` | Model hyperparameters (channels, kernel_size, hidden_size) |
-| `output` | `model_dir`, `report_dir` | Where to save models and reports |
+| `data` | `raw_path` | Path to the raw CSV |
+| `data` | `window_size` | Days of history per sample (default 14) |
+| `data` | `test_split`, `val_split` | Fractions of experiments held out |
+| `data` | `split_by` | `series` for unseen experiments, `crop` for unseen crops |
+| `training` | `batch_size`, `epochs`, `learning_rate`, `patience`, `seed` | Training settings |
+| `models` | `tcn`: `channels`, `kernel_size`, `dropout` | TCN architecture |
+| `models` | `lstm`, `rnn`: `hidden_size` | Recurrent model size |
+| `output` | `artifact_dir`, `report_dir` | Where bundles and reports are written |
 
 ---
 
-## API: `/predict`
+## API: `/v1/predict`
 
-**Request (JSON)**
+The model forecasts the day after the last observation, so **each timestep must include the observed `Daily_Methane_m3`**. Send at least `window_size` consecutive days; the last `window_size` rows are used. `Crop` and `Run_ID` are optional and ignored by the model.
+
+**Request**
 
 ```json
 {
-  "model": "tcn",
-  "window_size": 14,
+  "model": "lstm",
   "sequence": [
     {
-      "Crop": "Corn",
-      "Run_ID": 1,
+      "Crop": "Maize",
+      "Run_ID": 0,
       "Day": 1,
       "Temperature_C": 35.0,
       "pH": 7.2,
       "VFA_mgL": 1200,
-      "VS_percent": 8.5,
-      "CN_Ratio": 25,
-      "Lignin_percent": 12
+      "VS_percent": 90.9,
+      "CN_Ratio": 78.56,
+      "Lignin_percent": 15.18,
+      "Daily_Methane_m3": 0.000005
     }
   ]
 }
 ```
 
-- `model`: `"tcn"` \| `"lstm"` \| `"rnn"`
-- `window_size`: Number of timesteps (must match training; default 14)
-- `sequence`: List of timesteps; **at least `window_size`** rows. The last `window_size` rows (by `Day`) are used for prediction.
+The example shows one timestep; repeat the object for at least 14 consecutive days.
 
 **Response**
 
+Example response for the first 14 days of Maize, `Run_ID` 0, taken from the CSV by the Python snippet below. Your values will differ after your own training run.
+
 ```json
 {
-  "model": "tcn",
-  "predicted_methane_m3": 1.234
+  "model": "lstm",
+  "predicted_methane_m3": 0.01055,
+  "forecast_day": 15,
+  "window_size": 14
 }
+```
+
+Invalid input (too few days, gaps in `Day`, non-numeric or non-finite values, several series in one request, unknown model) returns **422** with `{"error": "invalid_input", "detail": "..."}`. Missing or unreadable bundles return **503**.
+
+**Calling the API from Python**
+
+```python
+import json
+import urllib.request
+
+import pandas as pd
+
+df = pd.read_csv("data/raw/methane_gas_from_different_crops.csv")
+series = df[(df["Crop"] == "Maize") & (df["Run_ID"] == 0)].sort_values("Day")
+history = series.iloc[:14].drop(columns=["Crop", "Run_ID"])
+
+request = urllib.request.Request(
+    "http://127.0.0.1:8000/v1/predict",
+    data=json.dumps({"model": "lstm", "sequence": history.to_dict("records")}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(request) as response:
+    print(json.load(response))
 ```
 
 ---
 
-## Evaluation Metrics
+## Evaluation
 
 | Metric | Description |
 |--------|-------------|
-| **RMSE** | Root mean squared error |
-| **MAE** | Mean absolute error |
-| **MAPE** | Mean absolute percentage error (%) |
+| **RMSE** | Root mean squared error (m³) |
+| **MAE** | Mean absolute error (m³) |
 | **R²** | Coefficient of determination |
+| **WAPE** | Sum of absolute errors divided by sum of absolute actuals |
+| **SMAPE** | Symmetric mean absolute percentage error, as a fraction |
+
+MAPE was replaced by WAPE and SMAPE because the target contains exact zeros, which makes MAPE infinite.
+
+**Protocol.** Scores are computed on experiments the model never saw. The `PERSISTENCE` row in `reports/model_comparison.json` predicts that tomorrow equals today; a model is only useful if it beats that row. Predictions are clipped at 0 m³.
+
+---
+
+## Model bundles
+
+Each `artifacts/<model>/` folder contains:
+
+| File | Content |
+|------|---------|
+| `manifest.json` | Architecture name and hyper-parameters, feature list, window size, test metrics, library versions |
+| `weights.pt` | Network weights, loaded with `weights_only=True` |
+| `preprocessor.json` | Training-set means, standard deviations and medians (plain JSON, no pickle) |
+
+The API and dashboard rebuild the network from the manifest, so changing the config can no longer silently mismatch saved weights.
+
+---
+
+## Development
+
+```bash
+make lint        # ruff check + format check
+make typecheck   # mypy (strict)
+make test        # pytest with coverage
+```
+
+Pre-commit runs ruff and mypy on every commit; CI runs lint, tests on Python 3.10 to 3.12, and a dependency audit.
 
 ---
 
 ## Reproducibility
 
-- Random seed set in `config.yaml` (`training.seed`) and applied in `train.py` via `set_seed()`.
-- Dependencies are listed in `requirements.txt`; pin versions for exact reproducibility.
-- Preprocessor and model artifacts are saved under `models/` and loaded by the API and dashboard.
-
----
+- `training.seed` seeds Python, NumPy and PyTorch; the split is derived from the same seed.
+- Dependencies and tool settings live in `pyproject.toml`.
+- Every bundle records the PyTorch and package versions used to create it.
